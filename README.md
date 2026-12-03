@@ -1,68 +1,176 @@
-# SalesLens — AI Sales Call Intelligence
+# SalesLens — AI Meeting Intelligence
 
-Single-user demonstration project for Google Meet sales call transcription and AI analysis. React/Vite, Node.js 24 Lambda, API Gateway HTTP API, Attendee Cloud, DynamoDB, Amazon Bedrock Nova Micro, S3 + CloudFront OAC, AWS SAM. No SQS, polling, WebSockets, LangChain, or extra transcription provider.
+> Serverless AI-powered sales conversation analysis using Amazon Bedrock, Google Meet and Attendee.
 
-## Quick start (Windows PowerShell)
+![Node.js](https://img.shields.io/badge/Node.js-Backend-339933?logo=node.js&logoColor=white) ![React](https://img.shields.io/badge/React-Dashboard-61DAFB?logo=react&logoColor=black) ![AWS](https://img.shields.io/badge/AWS-Serverless-FF9900) ![Amazon Bedrock](https://img.shields.io/badge/Amazon%20Bedrock-Generative%20AI-232F3E)
 
-Prerequisites: Node.js 24, npm, AWS CLI authenticated to an account allowed to create CloudFormation, IAM, Lambda, API Gateway, DynamoDB, S3, CloudFront, CloudWatch Logs resources, and invoke Bedrock; SAM CLI; Attendee API key and webhook secret. Default region is ap-southeast-2. Your local IAM identity having Bedrock access does not guarantee your deployed Lambda role or AWS account plan allows all resources. Check account limitations if deployment fails.
+## Overview
 
-1. Extract the ZIP, open PowerShell in the `ai-sales-analyst` directory.
-2. Run `Copy-Item .env.example .env` and `notepad .env`.
-3. Replace `ATTENDEE_API_KEY` with your existing key. In Attendee, Settings → Webhooks, copy the project's base64 webhook signing secret into `WEBHOOK_SECRET`. The secret is different from the API key. No need to create a project-level webhook: each bot created by this application subscribes automatically to `bot.state_change`. Keep the secret private. Leave JWT_SECRET blank; the deployment script generates and persists a random secret in .env. Do not use quotes in the .env values.
-4. Run `powershell -ExecutionPolicy Bypass -File .\deploy.ps1` (or `pwsh -File ./deploy.ps1` if using PowerShell 7). The script checks credentials and unit tests, validates and builds SAM, creates the AWS stack, builds React with only the public API URL, uploads assets and requests CloudFront invalidation. CloudFront provisioning can take longer than the demo target. The script prints your website and API URLs. If it fails, inspect the exact error and rerun after resolving it; it updates the same stack. Do not run with debug/PowerShell transcript logging: SAM receives secrets as local process arguments. NoEcho masks CloudFormation parameter display, not every possible local process/log exposure.
-5. Open the Website URL. Sign in with the demo account from .env (`interview` / `Interview@123` by default). **These are deliberately known demo credentials, not safe for a real/public deployment. Change PASSWORD to a unique strong password before deploying if possible; otherwise use only synthetic/non-sensitive calls, share no URL, and delete the stack immediately after the demo.** Do not put passwords in frontend source or VITE variables. Only a one-hour signed session token is stored in browser sessionStorage. This is not an enterprise identity solution. Logout clears the local token; existing copied tokens remain valid until expiration. Changing the signing secret invalidates them.
+SalesLens is a working, AWS-deployed proof of concept that converts sales meeting transcripts into structured, actionable insights. It is designed to help sales teams identify customer sentiment, buying signals, objections, prospect quality and suggested next actions without manually reviewing every conversation.
 
-## Test the workflow
+## Key capabilities
 
-- Start an English Google Meet session with consenting participants. In the app, fill title + URL, confirm consent, and click Join meeting. Admit AI Sales Analyst (transcription) if necessary. Example URLs must be normal meet.google.com/abc-defg-hij links, not lookup links.
-- Speak as salesperson and customer. Example: customer asks for pricing, a proposal and a demo; also mention a budget concern. End the meeting for all or remove the bot, which ends the bot's capture. Verify the bot ends in Attendee and the transcription is complete.
-- In the app, click **Fetch analysis** on that meeting. A signed completion webhook normally triggers the worker automatically; if the webhook is missed, the button checks Attendee and requests the worker once final transcript is ready. A first click may show analysis requested/analysing. Click again when ready. There is no timer. The app displays sentiment, prospect quality, short reason, buying signals, concerns, next action, weighted evidence score (if all factors are supported), and transcript.
-- Use Reload history to update the list manually. Existing bots created in Postman are not imported: the app tracks only its own meetings.
+- Submit a Google Meet URL and provision a meeting bot through Attendee.
+- Capture and process meeting transcripts after the call.
+- Receive event-driven completion notifications through an authenticated webhook.
+- Generate structured conversation insights with Amazon Bedrock (Amazon Nova Micro).
+- Evaluate buying intent using weighted business metrics.
+- Store and retrieve meeting analysis through DynamoDB and a React dashboard.
+- Support an on-demand refresh action rather than continuous client polling.
+- Deploy AWS infrastructure using AWS SAM and PowerShell scripts.
 
 ## Architecture
 
-`React (CloudFront → private S3) → HTTP API → API Lambda → Attendee → Google Meet`
+```mermaid
+flowchart TD
+    U[User] --> UI[React dashboard<br/>Amazon S3 + CloudFront]
+    UI --> GW[Amazon API Gateway]
+    GW --> API[API Lambda<br/>JWT authentication and bot management]
+    API --> AT[Attendee meeting bot]
+    AT --> GM[Google Meet]
+    AT -->|Post-processing webhook| GW
+    GW --> WH[Webhook Lambda<br/>HMAC signature validation]
+    WH -->|Asynchronous invocation| AN[Analysis Lambda]
+    AN -->|Retrieve transcript| AT
+    AN -->|Converse API| BR[Amazon Bedrock<br/>Nova Micro]
+    AN -->|Persist structured insights| DB[(Amazon DynamoDB)]
+    API -->|Read meeting results| DB
+```
 
-`Attendee bot.state_change / post_processing_completed → HTTP API → Webhook Lambda → async Analysis Lambda → Attendee transcript → Bedrock Converse → DynamoDB`
+### Processing workflow
 
-`Fetch analysis → POST refresh → API Lambda → DynamoDB (and Attendee/async worker if needed)`
+1. An authenticated user submits a meeting URL from the dashboard.
+2. The API Lambda creates a meeting bot using Attendee's API.
+3. Attendee joins the meeting and processes the transcript.
+4. The webhook Lambda validates the event's HMAC signature and initiates asynchronous analysis.
+5. The analysis Lambda obtains the transcript and requests structured insights from Amazon Bedrock.
+6. Analysis results are persisted in DynamoDB and made available to the dashboard through the API.
 
-The webhook uses the documented canonical JSON HMAC-SHA256 signature (base64 secret and signature). The worker checks that the bot is ended and transcription complete, then takes a conditional DynamoDB lease (100s, Lambda timeout 90s) to avoid concurrent/duplicate analyses. Lambda async retries are enabled. Manual refresh recovers failed or expired jobs; there is no separate dead-letter queue. No guarantee of exactly-once processing after a crash. A bot-level webhook can arrive before the DynamoDB item is created; early events may be ignored and the refresh button reconciles current state. Results are cached in DynamoDB. Bedrock output is normalized, and scores are calculated in Node.js from the 30/25/20/15/10 weights for interest, intent, budget, follow-up and objections respectively. Missing factors yield no overall score rather than invented evidence. This is not a probability of conversion. Captions can be inaccurate, and roles may be ambiguous.
+This event-driven design avoids continuous polling and separates webhook handling from longer-running AI analysis.
 
-## API endpoints
+## AI analysis and scoring
 
-| Method | Path | Authorization | Description |
-|---|---|---|---|
-| POST | /login | None | JSON username, password; returns signed token |
-| POST | /meetings | Bearer token | JSON title, meetingUrl, consent:true; creates bot |
-| GET | /meetings | Bearer token | Latest 100 meetings, sorted by creation |
-| GET | /meetings/{id} | Bearer token | Saved meeting detail, no side effects |
-| POST | /meetings/{id}/refresh | Bearer token | Fetch current status and optionally enqueue analysis |
-| POST | /webhooks/attendee | Attendee HMAC signature | Bot events |
+| Business metric | Weight |
+| --- | ---: |
+| Product interest | 30% |
+| Purchase intent | 25% |
+| Budget discussion | 20% |
+| Follow-up commitment | 15% |
+| Objections / concerns | 10% |
+| **Total** | **100%** |
 
-## Troubleshooting
+The analysis includes sentiment and its rationale, buying signals, concerns, prospect quality, a weighted score and recommended next actions. The score is a heuristic indicator of buying intent, not a calibrated conversion probability or a substitute for human judgment.
 
-- Attendee 400: verify meeting URL and API key/project; inspect the bot in Attendee dashboard. The app sets `transcription_settings.meeting_closed_captions` to an empty object (defaults). No separate provider key needed. If your Postman request used other settings, adjust `backend/api.mjs` accordingly.
-- Bot never joins: admit it, check guest restrictions, ensure meeting is active.
-- Transcript empty: check closed captions and English speech; verify bot transcript in Postman. The worker does not invent a result if transcript is empty.
-- Webhook 401: verify the correct project webhook secret (base64) in .env and redeploy. In Attendee bot details, inspect Webhooks deliveries. Manual refresh works independently of webhook delivery.
-- Bedrock failure: check Analysis Lambda log group in CloudWatch. The role has `bedrock:InvokeModel` for Nova Micro in the deployment region. Console outage is irrelevant to runtime API, but account permissions or model availability can still block execution.
-- CloudFront 403 / blank page: confirm deployment has finished, bucket has index.html, OAC policy exists, invalidation is complete. Do not make the bucket public.
-- If CloudFormation rolls back, inspect Events for the failed resource. If stack is ROLLBACK_COMPLETE after initial creation, delete it then rerun deployment. Do not delete unrelated stacks.
-- For local frontend development after deploying backend: `cd frontend`, `npm install`, set `$env:VITE_API_URL='https://your-api-id.execute-api.ap-southeast-2.amazonaws.com'`, then `npm run dev`. The backend uses a permissive CORS policy for this demo with bearer tokens and no cookies.
+## Technology stack
 
-## Data and cost
+| Layer | Technologies |
+| --- | --- |
+| Frontend | React.js, Vite, JavaScript, CSS |
+| Backend | Node.js, AWS Lambda, Amazon API Gateway |
+| Generative AI | Amazon Bedrock, Amazon Nova Micro, Converse API |
+| Meeting integration | Attendee API, Google Meet, webhooks |
+| Persistence | Amazon DynamoDB |
+| Hosting | Amazon S3, Amazon CloudFront |
+| Security | JWT, HMAC webhook validation, AWS IAM |
+| Infrastructure as Code | AWS SAM, AWS CloudFormation |
+| Deployment | AWS CLI, SAM CLI, PowerShell |
 
-The app stores analysis and a speaker-labelled transcript in encrypted DynamoDB (up to ~50,000 characters; longer transcripts retain the beginning and end with a visible truncation warning). There is no automatic expiry or transcript deletion UI in this demo; use test data only and remove stack afterwards. Attendee retains its own bot data separately; delete it in Attendee if required. CloudWatch function logs retain seven days; the application avoids printing credentials or transcript contents. Keep all participant consent and applicable privacy requirements in mind. AWS credits/free-tier coverage and Attendee credits are account-dependent; deploying may incur charges. This is a demo, not production-ready: add Cognito or equivalent auth, per-user authorization, stronger rate limiting, secrets management, retention and reliable failure destinations before using with real customer data.
+## Repository layout
 
-To clean up, run `powershell -ExecutionPolicy Bypass -File .\cleanup.ps1` and type DELETE when prompted. This deletes the frontend objects and SAM stack, including the DynamoDB table. It does not delete Attendee data or stop active Attendee bots. Verify the stack is deleted; SAM's shared packaging bucket may remain. Stop active bots separately and remove recordings/transcripts from Attendee.
+```text
+.
+├── backend/
+│   ├── api.mjs
+│   ├── webhook.mjs
+│   ├── worker.mjs
+│   ├── services.mjs
+│   ├── core.mjs
+│   ├── core.test.mjs
+│   └── package.json
+├── frontend/
+│   └── src/
+│       ├── main.jsx
+│       └── style.css
+├── template.yaml
+├── deploy.ps1
+├── cleanup.ps1
+├── .env.example
+└── README.md
+```
 
-## Validation and references
+## API reference
 
-`node --test backend/core.test.mjs` tests token expiry/tampering, meeting URL validation, transcript formatting, completion state, scoring, and webhook signature. Backend syntax and template YAML syntax were checked. The frontend build and SAM deployment must be run on your machine; no live AWS/Attendee credentials were used to test this project, and npm registry access was unavailable in the creation environment. No claims of end-to-end deployment are made.
+| Method | Route | Purpose |
+| --- | --- | --- |
+| POST | `/login` | Authenticate and obtain a JWT |
+| POST | `/meetings` | Create a meeting bot |
+| GET | `/meetings` | List meetings |
+| GET | `/meetings/{id}` | Retrieve a meeting and its analysis |
+| POST | `/meetings/{id}/refresh` | Request an on-demand refresh |
+| POST | `/webhooks/attendee` | Receive Attendee webhook events |
 
-- https://docs.attendee.dev/guides/webhooks
-- https://docs.attendee.dev/guides/transcription
-- https://docs.attendee.dev/api-reference/tag/bots/post/api/v1/bots
-- https://docs.aws.amazon.com/lambda/latest/dg/lambda-nodejs.html
-- https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-resource-httpapi.html
+Refer to the implementation for request schemas, authorization and response formats.
+
+## Setup and deployment
+
+### Prerequisites
+
+- Node.js and npm (the original deployment used Node.js 24 locally)
+- AWS CLI configured with an authorized AWS account
+- AWS SAM CLI
+- Access to Amazon Bedrock and the configured Nova model in the deployment region
+- Attendee account, API credentials and webhook configuration
+- PowerShell for the included deployment scripts
+
+```powershell
+git clone https://github.com/vinayak29iyer/saleslens-ai-meeting-intelligence.git
+cd saleslens-ai-meeting-intelligence
+Copy-Item .env.example .env
+```
+
+Configure the variables defined in `.env.example` with your own values. Never commit the populated `.env` file. Inspect `template.yaml` and `deploy.ps1` to confirm region, configuration and permissions before deployment.
+
+```powershell
+sam validate
+sam build
+powershell -ExecutionPolicy Bypass -File .\deploy.ps1
+```
+
+Configure the Attendee webhook to use the deployed webhook endpoint and matching signing secret as required by the integration. The original deployment used `ap-southeast-2`. AWS and Attendee usage may incur charges.
+
+## Tests
+
+```powershell
+cd backend
+npm install
+npm test
+```
+
+The original project validation covered login tokens, URL allowlisting, transcript ordering, completion after transcription, weighted scoring and webhook signature verification. Run the tests again against the version being published.
+
+## Security and production considerations
+
+- Keep API keys, JWT secrets, webhook signing secrets and demo credentials out of Git.
+- Use AWS IAM roles and least-privilege permissions; use managed secret storage for production.
+- Validate signed webhook events and design for duplicates, retries and out-of-order delivery.
+- Obtain appropriate participant notice and consent before recording or transcribing meetings. Apply retention policies and restrict access to transcripts and analysis.
+- Treat transcript content as untrusted input; validate AI outputs and avoid relying on the model for authorization or irreversible decisions.
+- The application is a proof of concept. Production rollout requires load testing, monitoring, cost controls, robust authentication and privacy review.
+
+## Demo
+
+A working version was deployed to AWS using SAM. Demo access can be provided on request; live credentials and private meeting data are intentionally excluded from this repository.
+
+## Potential enhancements
+
+- Enterprise SSO and role-based access control
+- CRM integration and sales team analytics
+- Durable queue-based processing for high-volume workloads
+- Model evaluation, usage monitoring and cost optimization
+- Redaction of sensitive transcript content
+
+## Author
+
+**Vinayak Iyer** — Solution Architect | Cloud-native applications | Generative AI
+
+[GitHub](https://github.com/vinayak29iyer)
