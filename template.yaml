@@ -1,0 +1,223 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: AI Sales Analyst - single-user demo
+Parameters:
+  UserName:
+    Type: String
+    MinLength: 1
+  LoginPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+  JwtSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+  AttendeeApiKey:
+    Type: String
+    NoEcho: true
+    MinLength: 1
+  WebhookSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 1
+  ModelId:
+    Type: String
+    Default: amazon.nova-micro-v1:0
+Globals:
+  Function:
+    Runtime: nodejs24.x
+    CodeUri: backend/
+    MemorySize: 256
+    Timeout: 25
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref Meetings
+Resources:
+  Meetings:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: botId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: botId
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: '$default'
+      CorsConfiguration:
+        AllowOrigins: ['*']
+        AllowHeaders: [Authorization, Content-Type]
+        AllowMethods: [GET, POST, OPTIONS]
+        MaxAge: 300
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 10
+        ThrottlingRateLimit: 5
+      RouteSettings:
+        'POST /login':
+          ThrottlingBurstLimit: 3
+          ThrottlingRateLimit: 1
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: api.handler
+      Environment:
+        Variables:
+          USER_NAME: !Ref UserName
+          PASSWORD: !Ref LoginPassword
+          JWT_SECRET: !Ref JwtSecret
+          ATTENDEE_API_KEY: !Ref AttendeeApiKey
+          WORKER_NAME: !Ref AnalysisFunction
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref Meetings
+        - LambdaInvokePolicy:
+            FunctionName: !Ref AnalysisFunction
+      Events:
+        Login:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: /login, Method: POST}
+        List:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: /meetings, Method: GET}
+        Create:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: /meetings, Method: POST, TimeoutInMillis: 25000}
+        Details:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: '/meetings/{id}', Method: GET}
+        Refresh:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: '/meetings/{id}/refresh', Method: POST, TimeoutInMillis: 25000}
+  WebhookFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: webhook.handler
+      Timeout: 8
+      Environment:
+        Variables:
+          WEBHOOK_SECRET: !Ref WebhookSecret
+          WORKER_NAME: !Ref AnalysisFunction
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref Meetings
+        - LambdaInvokePolicy:
+            FunctionName: !Ref AnalysisFunction
+      Events:
+        Incoming:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: /webhooks/attendee, Method: POST, TimeoutInMillis: 8000}
+  AnalysisFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: worker.handler
+      Timeout: 90
+      MemorySize: 512
+      Environment:
+        Variables:
+          ATTENDEE_API_KEY: !Ref AttendeeApiKey
+          MODEL_ID: !Ref ModelId
+      EventInvokeConfig:
+        MaximumEventAgeInSeconds: 3600
+        MaximumRetryAttempts: 2
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref Meetings
+        - Statement:
+            - Effect: Allow
+              Action: bedrock:InvokeModel
+              Resource: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${ModelId}'
+  ApiLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ApiFunction}'
+      RetentionInDays: 7
+  WebhookLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${WebhookFunction}'
+      RetentionInDays: 7
+  AnalysisLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AnalysisFunction}'
+      RetentionInDays: 7
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+  OriginAccess:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-${AWS::Region}-oac'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        PriceClass: PriceClass_200
+        HttpVersion: http2
+        Origins:
+          - Id: static
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt OriginAccess.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: static
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+  FrontendPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${FrontendBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+Outputs:
+  ApiUrl:
+    Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
+  WebhookUrl:
+    Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/webhooks/attendee'
+  FrontendBucketName:
+    Value: !Ref FrontendBucket
+  DistributionId:
+    Value: !Ref Distribution
+  WebsiteUrl:
+    Value: !Sub 'https://${Distribution.DomainName}'
+  ApiFunctionName:
+    Value: !Ref ApiFunction
+  AnalysisFunctionName:
+    Value: !Ref AnalysisFunction
+  WebhookFunctionName:
+    Value: !Ref WebhookFunction

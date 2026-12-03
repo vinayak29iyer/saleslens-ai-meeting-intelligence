@@ -1,0 +1,7 @@
+.env
+.env.*
+node_modules/
+.aws-sam/
+dist/
+samconfig.toml
+frontend/.env*
